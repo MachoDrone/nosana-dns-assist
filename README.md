@@ -11,7 +11,7 @@ Requirements: Linux, Python **3.10 or newer**, `sudo`/root access, and a running
 Run this command in a terminal on the affected machine:
 
 ```sh
-sudo python3 -I -c 'import hashlib,sys,urllib.request; u="https://raw.githubusercontent.com/MachoDrone/nosana-dns-assist/v0.1.0/nosana_dns_assist.py"; b=urllib.request.urlopen(u,timeout=30).read(2000001); hashlib.sha256(b).hexdigest()=="11d1afcf1d05f2d4f95b40cd64779feb7b5afec46f2bc8f7c0a25155360144d4" or sys.exit("Release checksum mismatch"); exec(compile(b,u,"exec"))'
+sudo python3 -I -c 'import hashlib,sys,urllib.request; u="https://raw.githubusercontent.com/MachoDrone/nosana-dns-assist/v0.1.0/nosana_dns_assist.py"; b=urllib.request.urlopen(u,timeout=30).read(2000001); hashlib.sha256(b).hexdigest()=="6453a2d2698507c2065149610f2634021e963139f21f986870b3b4a3595843c7" or sys.exit("Release checksum mismatch"); exec(compile(b,u,"exec"))'
 ```
 
 Python fetches the versioned release into memory, checks its SHA-256, and executes it. There is no separate download step, saved application file, `curl`, `wget`, clone, or package installation. The command runs the exact checked release; it does not follow future changes to `main`.

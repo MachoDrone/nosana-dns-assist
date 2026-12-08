@@ -110,6 +110,27 @@ def log_line(message):
     return f"{STAMP} stderr F {message}\n"
 
 
+class TimestampTests(unittest.TestCase):
+    def test_fraction_precision_and_offsets_normalize_to_utc(self):
+        expected_values = (
+            ("2026-01-02T03:04:05.1Z", "2026-01-02T03:04:05.100000+00:00"),
+            ("2026-01-02T03:04:05.123Z", "2026-01-02T03:04:05.123000+00:00"),
+            ("2026-01-02T03:04:05.123456Z", "2026-01-02T03:04:05.123456+00:00"),
+            ("2026-01-02T03:04:05.123456789Z", "2026-01-02T03:04:05.123456+00:00"),
+            ("2026-01-02T03:04:05.123456789+02:30", "2026-01-02T00:34:05.123456+00:00"),
+            ("2026-01-02T03:04:05Z", "2026-01-02T03:04:05+00:00"),
+        )
+        for value, expected in expected_values:
+            with self.subTest(value=value):
+                self.assertEqual(app.parse_timestamp(value), expected)
+
+    def test_invalid_or_timezone_free_timestamps_are_discarded(self):
+        for value in (None, [], "not-a-timestamp", "2026-01-02T03:04:05.123456789",
+                      "2026-01-02T03:04:05", "2026-13-02T03:04:05Z", "2026-01-02T03:04:05+25:00"):
+            with self.subTest(value=value):
+                self.assertIsNone(app.parse_timestamp(value))
+
+
 class LogPrivacyTests(unittest.TestCase):
     def test_error_output_is_allowlisted_not_redacted_raw_text(self):
         line = log_line(

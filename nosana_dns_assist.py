@@ -454,7 +454,15 @@ def utc_now():
 
 def parse_timestamp(value):
     try:
-        dt = datetime.datetime.fromisoformat(value.replace('Z', '+00:00'))
+        # Kubernetes log timestamps use nanoseconds; Python 3.10 accepts only
+        # millisecond or microsecond fractions. Normalize without rounding so
+        # an event cannot move into the next second or comparison phase.
+        match = re.fullmatch(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.([0-9]+))?(Z|[+-]\d\d:\d\d)', value)
+        if match is None:
+            return None
+        fraction = '.' + match[2][:6].ljust(6, '0') if match[2] else ''
+        zone = '+00:00' if match[3] == 'Z' else match[3]
+        dt = datetime.datetime.fromisoformat(match[1] + fraction + zone)
         if dt.tzinfo is None:
             return None
         return dt.astimezone(datetime.timezone.utc).isoformat()
