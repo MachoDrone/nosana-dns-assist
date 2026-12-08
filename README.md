@@ -8,9 +8,9 @@ It runs a baseline, temporarily adjusts DNS retry settings inside the existing `
 
 Requirements: Linux, Python **3.10 or newer**, `sudo`/root access, and a running supported Nosana installation. No Python packages need to be installed.
 
-**Connecting over SSH?** First open a persistent terminal using the [SSH instructions below](#using-ssh-without-interrupting-the-test), then run this command inside it. For a run already started in an ordinary SSH window, keep that window connected until the report is written.
+**Connecting over SSH?** Use the [one-command background launch below](#using-ssh-without-interrupting-the-test) so you can close SSH safely. For a test already started in an ordinary SSH window, keep that window connected until its report is written.
 
-Run this command in a terminal on the affected machine:
+For a foreground run, use this command in a terminal on the affected machine:
 
 ```sh
 sudo python3 -I -c 'import hashlib,sys,urllib.request; u="https://raw.githubusercontent.com/MachoDrone/nosana-dns-assist/v0.1.0/nosana_dns_assist.py"; b=urllib.request.urlopen(u,timeout=30).read(2000001); hashlib.sha256(b).hexdigest()=="6453a2d2698507c2065149610f2634021e963139f21f986870b3b4a3595843c7" or sys.exit("Release checksum mismatch"); exec(compile(b,u,"exec"))'
@@ -32,28 +32,35 @@ To check compatibility without applying the change, append `--check` to the comm
 
 ## Using SSH without interrupting the test
 
-Run the test inside **tmux on the Nosana host**. Its terminal session survives normal SSH disconnections and closed SSH windows, so the test can finish and write its report. The host must remain powered on; tmux does not survive a reboot.
+For Ubuntu hosts, paste this **one command** into an ordinary SSH terminal. Ubuntu's built-in service manager starts the test in the background; no tmux, extra package or saved application file is needed.
 
-1. Connect to the affected host over SSH. If `tmux` is not installed (`tmux: command not found`), install it with `sudo apt install tmux`.
-2. Start a named session as your normal login user:
+```sh
+sudo systemd-run --unit=nosana-dns-assist --description="Nosana DNS Assist temporary test" --collect --service-type=exec --property=KillMode=control-group --property=TimeoutStopSec=120 --property=SuccessExitStatus=130 --property=UMask=0077 --property=StandardOutput=journal --property=StandardError=journal --setenv=SUDO_UID="$(id -u)" --setenv=SUDO_GID="$(id -g)" python3 -I -c 'import hashlib,sys,urllib.request; u="https://raw.githubusercontent.com/MachoDrone/nosana-dns-assist/v0.1.0/nosana_dns_assist.py"; b=urllib.request.urlopen(u,timeout=30).read(2000001); hashlib.sha256(b).hexdigest()=="6453a2d2698507c2065149610f2634021e963139f21f986870b3b4a3595843c7" or sys.exit("Release checksum mismatch"); exec(compile(b,u,"exec"))'
+```
 
-   ```sh
-   tmux new -s nosana-dns-assist
-   ```
+Wait for `Running as unit: nosana-dns-assist.service` before closing SSH. That means the service started; it does not yet establish that the GitHub fetch, compatibility checks or trial succeeded. The service continues after SSH disconnects, finishes automatically, and attempts restoration before exiting. Nothing is enabled at boot; rebooting ends the test and removes the temporary DNS change.
 
-3. Inside that session, paste the complete GitHub launch command above. Leave Nosana running.
-4. To leave the test running, press **Ctrl-B**, release both keys, then press **D**. After tmux reports that it detached, you may close SSH. A normal accidental SSH disconnection also leaves the tmux session running.
-5. Reconnect over SSH to the **same host with the same login user**, then reopen the session:
+After reconnecting to the same host, check progress and find the report location with:
 
-   ```sh
-   tmux attach -t nosana-dns-assist
-   ```
+```sh
+sudo journalctl -u nosana-dns-assist -n 40 --no-pager
+```
 
-Do not paste the launch command again when reconnecting: the existing run remains in that session. To stop the test early, attach and press **Ctrl-C**, then wait for restoration and the report location. When it finishes normally, share the printed `REPORT.txt`; no restart of the test is needed. Afterward, type `exit` at the shell prompt if you want to close the tmux session.
+The last lines print `Send this one report: /tmp/nosana-dns-assist-.../REPORT.txt`. Share that file. Logs can include previous runs; use the latest run's timestamps and report path. Reports and journal entries remain after the temporary service finishes, subject to normal temporary-file cleanup and log retention. The completed service itself is removed, so an absent service in `systemctl status` is not proof that it never ran.
 
-**Already running outside tmux?** Keep the current SSH connection open until completion. Opening another tmux session does not move or protect an already-running foreground test. In an ordinary SSH terminal, a disconnect can send a hangup signal or break terminal output; the app is designed to stop and attempt restoration, but the run may be cut short and a complete report is not guaranteed.
+To stop early and allow cleanup:
 
-See the [tmux manual](https://man.openbsd.org/tmux) for session persistence and reconnecting.
+```sh
+sudo systemctl stop nosana-dns-assist
+```
+
+Wait for the stop command to return, then check the journal for restoration and the partial report. An interrupted diagnostic subprocess may be recorded as an error; check the report's restoration result. Closing SSH or pressing Ctrl-C while viewing logs does not stop this background test.
+
+Run the launch command only once per test. Reconnecting does not require another launch. An active service with that name blocks a second service launch, but an existing foreground test is separate.
+
+**Already running in an ordinary SSH window?** Keep that connection open until its report is written. This command starts a new run; it cannot move an existing run into the background. Do not launch it alongside a foreground test on the same node.
+
+The foreground command above remains available when you want Ctrl-C to stop the test directly. The background command uses the same version-pinned, checksum-verified application. See the [systemd-run manual](https://www.freedesktop.org/software/systemd/man/255/systemd-run.html) for transient services.
 
 ## Supported installations
 
