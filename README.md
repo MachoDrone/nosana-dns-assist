@@ -8,6 +8,8 @@ It runs a baseline, temporarily adjusts DNS retry settings inside the existing `
 
 Requirements: Linux, Python **3.10 or newer**, `sudo`/root access, and a running supported Nosana installation. No Python packages need to be installed.
 
+**Connecting over SSH?** First open a persistent terminal using the [SSH instructions below](#using-ssh-without-interrupting-the-test), then run this command inside it. For a run already started in an ordinary SSH window, keep that window connected until the report is written.
+
 Run this command in a terminal on the affected machine:
 
 ```sh
@@ -27,6 +29,31 @@ Allow approximately **21 minutes plus collection overhead**:
 Press **Ctrl-C** to finish early. The program restores any active change before writing a partial report; an in-flight check can take a little time to finish. A reboot also removes the runtime-only change.
 
 To check compatibility without applying the change, append `--check` to the command above. This still uses root to verify the selected installation.
+
+## Using SSH without interrupting the test
+
+Run the test inside **tmux on the Nosana host**. Its terminal session survives normal SSH disconnections and closed SSH windows, so the test can finish and write its report. The host must remain powered on; tmux does not survive a reboot.
+
+1. Connect to the affected host over SSH. If `tmux` is not installed (`tmux: command not found`), install it with `sudo apt install tmux`.
+2. Start a named session as your normal login user:
+
+   ```sh
+   tmux new -s nosana-dns-assist
+   ```
+
+3. Inside that session, paste the complete GitHub launch command above. Leave Nosana running.
+4. To leave the test running, press **Ctrl-B**, release both keys, then press **D**. After tmux reports that it detached, you may close SSH. A normal accidental SSH disconnection also leaves the tmux session running.
+5. Reconnect over SSH to the **same host with the same login user**, then reopen the session:
+
+   ```sh
+   tmux attach -t nosana-dns-assist
+   ```
+
+Do not paste the launch command again when reconnecting: the existing run remains in that session. To stop the test early, attach and press **Ctrl-C**, then wait for restoration and the report location. When it finishes normally, share the printed `REPORT.txt`; no restart of the test is needed. Afterward, type `exit` at the shell prompt if you want to close the tmux session.
+
+**Already running outside tmux?** Keep the current SSH connection open until completion. Opening another tmux session does not move or protect an already-running foreground test. In an ordinary SSH terminal, a disconnect can send a hangup signal or break terminal output; the app is designed to stop and attempt restoration, but the run may be cut short and a complete report is not guaranteed.
+
+See the [tmux manual](https://man.openbsd.org/tmux) for session persistence and reconnecting.
 
 ## Supported installations
 
