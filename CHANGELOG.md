@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0 — 2026-12-08
+
+- Default launch applies continuous DNS retry assistance through a temporary systemd service and returns only after the overlay is active.
+- SSH may close after the `Assist active` confirmation. Stop with `sudo systemctl stop nosana-dns-assist`; a reboot also removes assistance.
+- No baseline, DNS/HTTPS probes, daemon-log collection, or reports in the default mode.
+- Added `--foreground` for continuous assistance controlled directly with Ctrl-C.
+- Moved timed comparison and reporting behind the explicit `--diagnose` option. `--check` remains a read-only compatibility/probe check.
+- The service uses the verified in-memory application source without another download or saved application script. It is not enabled at boot and does not automatically restart.
+- Existing version 0.1.0 runs are not migrated automatically.
+
+The resolver settings and experimental status are unchanged. This release changes how assistance starts and stays active; it does not establish effectiveness against every connection error.
+
 ## 0.1.0 — 2026-12-08
 
 Initial experimental release.

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Nosana DNS Assist: an experimental, reversible DNS retry comparison.
+"""Nosana DNS Assist: temporary, continuous DNS retry assistance.
 Community-maintained. No proven repair or vendor endorsement is implied.
 """
 import argparse
+import base64
 import ctypes
 import concurrent.futures
 import datetime
@@ -15,6 +16,7 @@ import json
 import os
 import pathlib
 import re
+import select
 import signal
 import socket
 import stat
@@ -22,8 +24,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
+SERVICE_UNIT = 'nosana-dns-assist.service'
+SERVICE_BOOTSTRAP = ('import sys,zlib;'
+                     'b=zlib.decompress(sys.stdin.buffer.read(2000001));'
+                     'exec(compile(b,"<nosana-dns-assist-service>","exec"))')
 PROBE_LIMITS = {'dnsQueryMs': 6500, 'processMs': 16000, 'outerSeconds': 20}
 MARKER = '# Temporary nosana-dns-retry-trial; original file is underneath this mount.'
 NATIVE_CLIENT = '/var/lib/nosana/runtime/current/bin/podman'
@@ -162,6 +169,26 @@ class NamespaceOverlay:
                     (root.st_dev, root.st_ino) == self.root_identity)
         except (FileNotFoundError, ProcessLookupError):
             return False
+
+    def check_active(self, active):
+        """Verify the original target still sees our exact temporary file."""
+        if not self.identity_alive():
+            raise RuntimeError('Original target namespace changed')
+        fd = os.open('/proc/%d/root/etc/resolv.conf' % self.pid, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            metadata = os.fstat(fd)
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 65536:
+                raise RuntimeError('Active resolver file is unsupported')
+            data = os.read(fd, 65537)
+            info = pathlib.Path('/proc/self/fdinfo/%d' % fd).read_text()
+            mount_id = int(next(line.split()[1] for line in info.splitlines()
+                                if line.startswith('mnt_id:')))
+            if mount_id != active['overlayMountId'] or digest(data) != active['trialSha256']:
+                raise RuntimeError('Temporary resolver overlay changed')
+        finally:
+            os.close(fd)
+        if not self.identity_alive():
+            raise RuntimeError('Original target namespace changed during verification')
 
     def _release(self):
         for name in ('ns_fd', 'root_fd', 'proc_fd', 'lock_fd'):
@@ -1117,13 +1144,170 @@ def give_reports_to_invoker(directory):
     os.chown(directory, uid, gid, follow_symlinks=False)
 
 
+def run_continuous(runtime, stop=None, overlay_factory=NamespaceOverlay,
+                   sleep=time.sleep, notify=None, emit=None):
+    """Apply immediately; retain only lifecycle state, then verify restoration."""
+    stop = stop or (lambda: False)
+    emit = emit or (lambda _value: None)
+    result = {'restoration': {'event': 'not_applied', 'changes': 'none'},
+              'error': None, 'interrupted': False, 'exitCode': 0}
+    overlay = None
+    try:
+        if not stop():
+            runtime.check_identity()
+            overlay = overlay_factory(**runtime.overlay_arguments())
+            active = overlay.start()
+            runtime.check_identity()
+            overlay.check_active(active)
+            if not stop():
+                if notify:
+                    notify()
+                emit({**active, 'event': 'assist_active'})
+            while not stop():
+                runtime.check_identity()
+                overlay.check_active(active)
+                # A worker that has already restored must not leave an "active"
+                # service behind. Its terminal reply remains queued for close().
+                channel = getattr(overlay, 'channel', None)
+                if channel is not None and select.select([channel], [], [], 0)[0]:
+                    raise RuntimeError('Namespace worker stopped')
+                for _ in range(25):
+                    if stop():
+                        break
+                    sleep(0.2)
+    except KeyboardInterrupt:
+        result['interrupted'] = True
+    except Exception as exc:
+        result['error'] = type(exc).__name__
+    finally:
+        if overlay is not None:
+            try:
+                result['restoration'] = overlay.close()
+            except BaseException as exc:
+                result['restoration'] = {'event': 'cleanup_unconfirmed', 'errorType': type(exc).__name__}
+            if (result['restoration'].get('event') != 'restored' or
+                    not result['restoration'].get('restorationVerified')):
+                result['error'] = 'RestorationUnverified'
+        try:
+            emit({'event': 'assist_stopped', 'restoration': result['restoration'],
+                  'error': result['error']})
+        except Exception:
+            result['error'] = result['error'] or 'OutputError'
+    result['interrupted'] = result['interrupted'] or bool(stop())
+    result['exitCode'] = 1 if result['error'] else 0
+    return result
+
+
+def notify_ready(address):
+    if not address or address[0] not in ('/', '@'):
+        raise RuntimeError('The service notification socket is unavailable')
+    if address.startswith('@'):
+        address = '\0' + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+        channel.settimeout(5)
+        channel.connect(address)
+        channel.sendall(b'READY=1\nSTATUS=DNS retry assist active; temporary container overlay')
+
+
+def service_source():
+    # The checksum-verifying GitHub launcher keeps its exact source in b.
+    # Direct-file execution uses that file instead, without another network fetch.
+    source = globals().get('b')
+    if not isinstance(source, bytes):
+        filename = globals().get('__file__')
+        if not filename:
+            raise RuntimeError('Source bytes are unavailable; use the documented launcher or --foreground')
+        source = pathlib.Path(filename).read_bytes()
+    if not source or len(source) > 2000000:
+        raise RuntimeError('Unsupported application source size')
+    return source
+
+
+def service_command(source_bytes, child_args):
+    if not isinstance(source_bytes, bytes) or not source_bytes or len(source_bytes) > 2000000:
+        raise RuntimeError('Unsupported application source')
+    payload = base64.b64encode(zlib.compress(source_bytes, 9)).decode('ascii')
+    if len(payload) > 100000:
+        raise RuntimeError('Compressed application source is too large for service transport')
+    interpreter = str(pathlib.Path(sys.executable).resolve())
+    # Source is data, not ExecStart text. Fixed bootstrap and validated selectors
+    # contain no systemd expansion characters, including on older systemd releases.
+    if any(character in interpreter for character in ('$', '%')):
+        raise RuntimeError('Unsupported Python executable path')
+    properties = ['Type=notify', 'NotifyAccess=main', 'TimeoutStartSec=90',
+                  'TimeoutStopSec=120', 'KillMode=control-group', 'Restart=no',
+                  'UMask=0077', 'StandardInput=data', 'StandardInputData=' + payload,
+                  'StandardOutput=journal', 'StandardError=journal']
+    return (['systemd-run', '--quiet', '--collect', '--unit=' + SERVICE_UNIT,
+             '--description=Temporary Nosana DNS Assist'] +
+            ['--property=' + value for value in properties] +
+            ['--', interpreter, '-I', '-c', SERVICE_BOOTSTRAP, '--service-child', *child_args])
+
+
+def service_state():
+    output = command(['systemctl', 'show', SERVICE_UNIT, '--no-pager',
+                      '--property=LoadState,ActiveState,SubState'])
+    state = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
+    if state.get('LoadState') not in ('not-found', 'loaded', 'masked', 'error', 'bad-setting', 'merged'):
+        raise RuntimeError('Unable to identify the service state')
+    return state
+
+
+def launch_service(source_bytes, args):
+    status_command = 'sudo systemctl status nosana-dns-assist --no-pager'
+    stop_command = 'sudo systemctl stop nosana-dns-assist'
+    state = service_state()
+    if state['LoadState'] != 'not-found':
+        print('A nosana-dns-assist unit already exists; no second service was started.', flush=True)
+        print('Status: ' + status_command, flush=True)
+        print('Stop: ' + stop_command, flush=True)
+        return 1
+    child_args = []
+    if args.wrapper:
+        child_args.extend(['--wrapper', args.wrapper])
+    if args.native:
+        child_args.append('--native')
+    if args.expect_host:
+        child_args.extend(['--expect-host', args.expect_host])
+    try:
+        started = subprocess.run(service_command(source_bytes, child_args),
+                                 capture_output=True, text=True, timeout=220)
+    except KeyboardInterrupt:
+        print('Startup wait interrupted; the service may still be starting.', flush=True)
+        print('Status: ' + status_command, flush=True)
+        print('Stop: ' + stop_command, flush=True)
+        return 130
+    except subprocess.TimeoutExpired:
+        print('Service startup was not confirmed before the deadline. Check its current status.', flush=True)
+        print('Status: ' + status_command, flush=True)
+        return 1
+    if started.returncode != 0:
+        print('Assist startup was not confirmed; no existing service was replaced.', flush=True)
+        print('Status: ' + status_command, flush=True)
+        print('Details: sudo journalctl -u nosana-dns-assist -n 20 --no-pager', flush=True)
+        return 1
+    state = service_state()
+    if state.get('ActiveState') != 'active' or state.get('SubState') != 'running':
+        print('Assist is no longer active. Check its current status.', flush=True)
+        print('Status: ' + status_command, flush=True)
+        return 1
+    print('Assist active; SSH can close. It remains active until stopped, rebooted, or the target changes.', flush=True)
+    print('Status: ' + status_command, flush=True)
+    print('Stop: ' + stop_command, flush=True)
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--version', action='version', version='Nosana DNS Assist ' + VERSION)
     layout = parser.add_mutually_exclusive_group()
     layout.add_argument('--wrapper', help='Explicit Docker wrapper; otherwise select one valid layout automatically')
     layout.add_argument('--native', action='store_true', help='Use the standard managed native Podman service')
-    parser.add_argument('--check', action='store_true', help='Read-only runtime, resolver and probe check; no overlay or report files')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--check', action='store_true', help='Read-only runtime, resolver and probe check; no overlay or report files')
+    mode.add_argument('--diagnose', action='store_true', help='Opt-in baseline/trial/recovery diagnostics with a local report')
+    mode.add_argument('--foreground', action='store_true', help='Apply continuously in this terminal; Ctrl-C restores and quits')
+    mode.add_argument('--service-child', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--expect-host', help='Abort if the short host name differs')
     parser.add_argument('--baseline-seconds', type=float, default=300)
     parser.add_argument('--trial-seconds', type=float, default=900)
@@ -1135,14 +1319,33 @@ def main(argv=None):
         parser.error('Durations must be finite, nonnegative and at most 86400 seconds; trial must be positive')
     if not math.isfinite(args.interval) or args.interval < 5 or args.interval > 3600:
         parser.error('Interval must be between 5 and 3600 seconds')
+    if not args.diagnose and (durations != {'baseline': 300, 'trial': 900, 'recovery': 60} or args.interval != 10):
+        parser.error('Comparison durations and probe interval require --diagnose')
+    if args.wrapper is not None and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', args.wrapper):
+        parser.error('Invalid wrapper name')
+    if args.expect_host is not None and not re.fullmatch(r'[A-Za-z0-9_.-]+', args.expect_host):
+        parser.error('Invalid expected host name')
     if args.expect_host and socket.gethostname().split('.')[0] != args.expect_host:
         parser.error('Host identity mismatch')
     if os.geteuid() != 0:
         parser.error('Run with sudo/root; help and version do not require root')
+    if not (args.check or args.diagnose or args.foreground or args.service_child):
+        return launch_service(service_source(), args)
+    notify_address = None
+    if args.service_child:
+        # Only this service's main process may notify readiness. Podman also
+        # understands NOTIFY_SOCKET, so do not pass it to runtime subprocesses.
+        notify_address = os.environ.pop('NOTIFY_SOCKET', None)
+        if not notify_address:
+            parser.error('The internal service mode requires a systemd notification socket')
+    stop = [False]
+    def stopping(*_):
+        stop[0] = True
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stopping)
     runtime = discover_runtime(args.wrapper, args.native)
     info = runtime.readiness()
     print('Nosana DNS Assist %s — %s layout' % (VERSION, runtime.mode), flush=True)
-    print('Experimental DNS retry comparison; no service restart or DNS-server replacement.', flush=True)
     if args.check:
         measured = runtime.probe_round()
         print(json.dumps({'check': 'read_only', 'configuration': info,
@@ -1150,14 +1353,23 @@ def main(argv=None):
         fatal = any(item.get('kind') in ('command_error', 'invalid_probe_output', 'probe_error') for item in measured)
         print('Check complete. No settings changed and no report files created.', flush=True)
         return 1 if fatal else 0
+    if not args.diagnose:
+        def lifecycle(value):
+            if value['event'] == 'assist_active':
+                print('DNS retry assist active. Original DNS servers retained; no probes or log collection.', flush=True)
+                if args.foreground:
+                    print('Keep this terminal open; Ctrl-C restores and quits.', flush=True)
+            elif value['event'] == 'assist_stopped':
+                print('Restoration: ' + json.dumps(value['restoration'], sort_keys=True), flush=True)
+                if value['error']:
+                    print('Assist stopped: ' + value['error'], flush=True)
+        return run_continuous(runtime, stop=lambda: stop[0],
+                              notify=(lambda: notify_ready(notify_address)) if args.service_child else None,
+                              emit=lifecycle)['exitCode']
+    print('Opt-in DNS retry comparison; no service restart or DNS-server replacement.', flush=True)
     directory = tempfile.mkdtemp(prefix='nosana-dns-assist-', dir='/tmp')
     evidence = pathlib.Path(directory) / 'evidence.jsonl'
     fd = os.open(evidence, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    stop = [False]
-    def stopping(*_):
-        stop[0] = True
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, stopping)
     print('Planned phases: baseline %.0fs, trial %.0fs, recovery %.0fs; collection overhead can add time.' % tuple(durations.values()), flush=True)
     print('Ctrl-C ends collection and restores the original settings. Report directory: ' + directory, flush=True)
     with os.fdopen(fd, 'w') as stream:

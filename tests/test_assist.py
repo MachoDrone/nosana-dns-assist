@@ -575,7 +575,7 @@ class AssessmentFlowTests(unittest.TestCase):
              mock.patch.object(app, "write_report", side_effect=write), \
              mock.patch.object(app, "give_reports_to_invoker"), \
              contextlib.redirect_stdout(io.StringIO()):
-            code = app.main(["--baseline-seconds", "1", "--trial-seconds", "1",
+            code = app.main(["--diagnose", "--baseline-seconds", "1", "--trial-seconds", "1",
                              "--recovery-seconds", "1", "--interval", "5"])
             self.assertEqual(code, 130)
             self.assertTrue((pathlib.Path(directory) / "REPORT.txt").exists())
